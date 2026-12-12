@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from langchain_core.language_models import BaseChatModel
+    from langchain_core.tools import BaseTool
     from langgraph.graph.state import CompiledStateGraph
 
 from tests.evals.utils import (
@@ -27,6 +28,7 @@ from tests.evals.utils import (
     final_text_contains,
     run_agent,
     tool_call,
+    tool_called,
 )
 
 pytestmark = [pytest.mark.eval_category("tool_use")]
@@ -330,4 +332,158 @@ def test_chain_create_issue_then_notify(model: BaseChatModel) -> None:
                 final_text_contains("memory leak", case_insensitive=True),
             )
         ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Large catalog: four nearby lookups per record, all with the same input shape.
+# ---------------------------------------------------------------------------
+
+_LOOKUPS = {
+    "AC-781": [
+        ("crm_account_creator", "Get the user ID that created a CRM account.", "USR-125"),
+        ("crm_account_owner", "Get the current sales owner ID of a CRM account.", "USR-451"),
+        ("crm_account_contact", "Get the primary customer contact ID of a CRM account.", "CT-203"),
+        ("crm_account_parent", "Get the parent account ID of a CRM account.", "AC-148"),
+    ],
+    "INV-2048": [
+        ("billing_invoice_reference", "Get the external reference of an invoice.", "BIL-5Y28"),
+        ("billing_refund_reference", "Get the latest refund reference for an invoice.", "REF-7H03"),
+        (
+            "billing_payment_reference",
+            "Get the latest successful payment reference for an invoice.",
+            "PAY-8Q41",
+        ),
+        (
+            "billing_attempt_reference",
+            "Get the latest failed payment reference for an invoice.",
+            "ATT-9G85",
+        ),
+    ],
+    "TKT-406": [
+        ("support_ticket_assignee", "Get the agent ID currently handling a ticket.", "AGT-283"),
+        ("support_ticket_requester", "Get the ID of the customer who opened a ticket.", "CUS-495"),
+        ("support_ticket_team", "Get the team ID currently handling a ticket.", "TEAM-23"),
+        ("support_ticket_escalation", "Get the escalation manager ID for a ticket.", "AGT-829"),
+    ],
+    "EVT-552": [
+        ("calendar_meeting_host", "Get the host ID for a calendar event.", "EMP-152"),
+        ("calendar_meeting_link", "Get the video conference ID for a calendar event.", "VC-347"),
+        ("calendar_meeting_building", "Get the building ID for a calendar event.", "BLD-19"),
+        (
+            "calendar_meeting_room",
+            "Get the physical room ID booked for a calendar event.",
+            "RM-36B",
+        ),
+    ],
+    "PR-275": [
+        ("github_pr_author", "Get the author ID for a GitHub pull request.", "DEV-175"),
+        (
+            "github_pr_reviewer",
+            "Get the currently requested reviewer ID for a GitHub pull request.",
+            "DEV-711",
+        ),
+        ("github_pr_assignee", "Get the assignee ID for a GitHub pull request.", "DEV-398"),
+        ("github_pr_approver", "Get the last approver ID for a GitHub pull request.", "DEV-978"),
+    ],
+    "CH-118": [
+        ("slack_channel_creator", "Get the original creator ID of a Slack channel.", "U-63L5"),
+        ("slack_channel_moderator", "Get the moderator ID of a Slack channel.", "U-13R4"),
+        ("slack_channel_workspace", "Get the workspace ID of a Slack channel.", "W-48T7"),
+        ("slack_channel_owner", "Get the current owner ID of a Slack channel.", "U-89K2"),
+    ],
+    "DOC-350": [
+        (
+            "docs_page_approver",
+            "Get the approver ID of the published documentation page.",
+            "EMP-643",
+        ),
+        ("docs_page_editor", "Get the last editor ID of a documentation page.", "EMP-851"),
+        ("docs_page_author", "Get the original author ID of a documentation page.", "EMP-240"),
+        (
+            "docs_page_reviewer",
+            "Get the pending draft reviewer ID of a documentation page.",
+            "EMP-682",
+        ),
+    ],
+    "SVC-927": [
+        (
+            "deploy_current_revision",
+            "Get the revision now serving a service in production.",
+            "REV-6FA2",
+        ),
+        (
+            "deploy_staged_revision",
+            "Get the revision now serving a service in staging.",
+            "REV-81DB",
+        ),
+        (
+            "deploy_previous_revision",
+            "Get the revision immediately preceding a service's current production release.",
+            "REV-71CD",
+        ),
+        (
+            "deploy_pending_revision",
+            "Get the next revision queued for production for a service.",
+            "REV-53AB",
+        ),
+    ],
+}
+
+
+def _lookup_tool(name: str, description: str, key: str, result: str) -> BaseTool:
+    @tool(name, description=description)
+    def lookup(record_id: str) -> str:
+        return result if record_id == key else "Record not found"
+
+    return lookup
+
+
+_LARGE_CATALOG = [
+    _lookup_tool(name, description, key, result)
+    for key, fields in _LOOKUPS.items()
+    for name, description, result in fields
+]
+
+
+def _lookup_scorer(name: str, record_id: str, result: str) -> TrajectoryScorer:
+    args: dict[str, object] = {"record_id": record_id}
+    return (
+        TrajectoryScorer()
+        .expect(
+            agent_steps=2,
+            tool_call_requests=1,
+            tool_calls=[tool_call(name=name, args_equals=args)],
+        )
+        .success(tool_called(name=name, args_equals=args), final_text_contains(result))
+    )
+
+
+@pytest.mark.eval_tier("hillclimb")
+@pytest.mark.langsmith
+def test_large_catalog_direct_payment(model: BaseChatModel) -> None:
+    """Distinguish successful payments from failed attempts and refunds."""
+    run_agent(
+        create_deep_agent(model=model, tools=_LARGE_CATALOG),
+        model=model,
+        query=(
+            "Look up the latest successful payment reference for invoice INV-2048. "
+            "Return just the reference."
+        ),
+        scorer=_lookup_scorer("billing_payment_reference", "INV-2048", "PAY-8Q41"),
+    )
+
+
+@pytest.mark.eval_tier("hillclimb")
+@pytest.mark.langsmith
+def test_large_catalog_indirect_revision(model: BaseChatModel) -> None:
+    """Infer the prior production revision from an incident report."""
+    run_agent(
+        create_deep_agent(model=model, tools=_LARGE_CATALOG),
+        model=model,
+        query=(
+            "The new release of SVC-927 is failing. What was serving production traffic "
+            "immediately before it went live? Give only the revision ID."
+        ),
+        scorer=_lookup_scorer("deploy_previous_revision", "SVC-927", "REV-71CD"),
     )
