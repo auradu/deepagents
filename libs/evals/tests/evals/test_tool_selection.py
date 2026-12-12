@@ -23,12 +23,12 @@ if TYPE_CHECKING:
     from langchain_core.tools import BaseTool
     from langgraph.graph.state import CompiledStateGraph
 
+from tests.evals._lookup import LookupResult
 from tests.evals.utils import (
     TrajectoryScorer,
     final_text_contains,
     run_agent,
     tool_call,
-    tool_called,
 )
 
 pytestmark = [pytest.mark.eval_category("tool_use")]
@@ -455,7 +455,7 @@ def _lookup_scorer(name: str, record_id: str, result: str) -> TrajectoryScorer:
             tool_call_requests=1,
             tool_calls=[tool_call(name=name, args_equals=args)],
         )
-        .success(tool_called(name=name, args_equals=args), final_text_contains(result))
+        .success(LookupResult(name, record_id, result))
     )
 
 
