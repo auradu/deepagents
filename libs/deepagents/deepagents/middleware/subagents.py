@@ -92,6 +92,23 @@ _FORK_RECURSION_REFUSAL = (
 )
 
 
+def _subagent_text_result(messages: Sequence[BaseMessage]) -> tuple[str, Literal["success", "error"]]:
+    """Keep earlier answers after an empty end turn, but flag possible preambles."""
+    skipped_empty = False
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            # A fork inherits the parent's answers before the delegated task.
+            break
+        if not isinstance(message, AIMessage):
+            continue
+        if text := message.text.rstrip():
+            if skipped_empty:
+                text = f"[The subagent's final response was empty. This text is from an earlier step.]\n\n{text}"
+            return text, "success"
+        skipped_empty = True
+    return "The subagent returned no assistant text.", "error"
+
+
 def _refusal_notice(refusal: RefusalContentBlock) -> str:
     """Return the task result reported when a model in the subagent refused."""
     notice = "The subagent stopped because a model refused the request."
@@ -290,8 +307,10 @@ class CompiledSubAgent(TypedDict):
 
     When the subagent completes, the parent reads the returned state:
     if `structured_response` is non-`None`, it is JSON-serialized and used as
-    the `ToolMessage` content; otherwise, the last non-empty `AIMessage`
-    text is used.
+    the `ToolMessage` content. For text results, an empty final `AIMessage`
+    causes earlier assistant text from the current turn to be labeled as such.
+    Without assistant text, the tool reports an error. Model refusals are
+    reported separately.
 
     Examples:
         Using `create_agent` with `response_format`:
@@ -852,6 +871,7 @@ def _build_task_tool(  # noqa: C901, PLR0915
             k: v for k, v in result.items() if k not in _EXCLUDED_STATE_KEYS and k not in private_state_keys and not _is_unchanged(k, v, inputs)
         }
 
+        status: Literal["success", "error"] = "success"
         structured = result.get("structured_response")
         if structured is not None:
             if hasattr(structured, "model_dump_json"):
@@ -863,17 +883,7 @@ def _build_task_tool(  # noqa: C901, PLR0915
         elif refusal := _refusal_in(result["messages"][-1] if result["messages"] else None):
             content = _refusal_notice(refusal)
         else:
-            # Walk back to the last AIMessage with non-empty text. Anthropic
-            # occasionally emits a trailing empty `end_turn` AIMessage after a
-            # successful final tool call, which would otherwise be forwarded
-            # as an empty ToolMessage.
-            content = ""
-            for msg in reversed(result["messages"]):
-                if isinstance(msg, AIMessage):
-                    text = msg.text.rstrip() if msg.text else ""
-                    if text:
-                        content = text
-                        break
+            content, status = _subagent_text_result(result["messages"])
 
         # The subagent saves its checkpoints under `checkpoint_ns`, so a client can
         # load its history from it. The model never sees `artifact`.
@@ -881,7 +891,7 @@ def _build_task_tool(  # noqa: C901, PLR0915
         return Command(
             update={
                 **state_update,
-                "messages": [ToolMessage(content, tool_call_id=tool_call_id, artifact=artifact)],
+                "messages": [ToolMessage(content, tool_call_id=tool_call_id, artifact=artifact, status=status)],
             }
         )
 

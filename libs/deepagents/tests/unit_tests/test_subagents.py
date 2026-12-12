@@ -1897,7 +1897,50 @@ class TestSubAgents:
 
         tool_messages = [msg for msg in result["messages"] if msg.type == "tool"]
         assert len(tool_messages) == 1
-        assert tool_messages[0].content == "The real answer from the subagent."
+        assert tool_messages[0].status == "success"
+        assert tool_messages[0].content == (
+            "[The subagent's final response was empty. This text is from an earlier step.]\n\nThe real answer from the subagent."
+        )
+
+    @pytest.mark.parametrize(
+        ("before", "after", "status", "expected"),
+        [
+            ("I'll check.", "", "success", "[The subagent's final response was empty. This text is from an earlier step.]\n\nI'll check."),
+            ("42 rows.", "  ", "success", "[The subagent's final response was empty. This text is from an earlier step.]\n\n42 rows."),
+            ("", "", "error", "The subagent returned no assistant text."),
+            ("I'll check.", [{"type": "text", "text": "42 "}, {"type": "text", "text": "rows."}], "success", "42 rows."),
+        ],
+    )
+    def test_task_result_after_tool_call(self, before: str, after: str | list[dict], status: str, expected: str) -> None:
+        """An empty final turn must not pass off a tool-call preamble as the answer."""
+
+        @tool
+        def lookup() -> str:
+            """Count the rows."""
+            return "42 rows"
+
+        call = AIMessage(content=before, tool_calls=[{"name": "lookup", "args": {}, "id": "lookup_1"}])
+        worker = _ScriptedChatModel(responses=[call, AIMessage(content=after)])
+        agent = create_deep_agent(
+            model=_delegate_once(),
+            subagents=[SubAgent(name="worker", description="Counts rows.", system_prompt="Count rows.", tools=[lookup], model=worker)],
+        )
+        result = agent.invoke({"messages": [HumanMessage(content="Count rows.")]})
+        (task,) = [m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "task"]
+        assert (task.status, task.content) == (status, expected)
+
+    def test_empty_fork_does_not_return_parent_history(self) -> None:
+        """The parent may have answered a different question before delegating."""
+        worker = _ScriptedChatModel(responses=[AIMessage(content="")])
+        agent = create_deep_agent(
+            model=_delegate_once(),
+            subagents=[SubAgent(name="worker", description="Counts rows.", mode="fork", model=worker)],
+        )
+        history = [HumanMessage(content="First task"), AIMessage(content="Previous answer."), HumanMessage(content="Count rows.")]
+        result = agent.invoke({"messages": history})
+        (task,) = [m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "task"]
+        assert task.status == "error"
+        assert "Previous answer." not in task.content
 
     def test_subagent_streaming_emits_messages_and_updates_from_subgraph(self) -> None:
         """Test end-to-end subagent streaming with `subgraphs=True`.
